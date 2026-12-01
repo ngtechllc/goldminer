@@ -88,6 +88,7 @@ const SFX = {
   splash: () => noise(0.15, 0.06, 1500, 0.5),
   horn: () => { tone(196, 0.6, 'sawtooth', 0.09); tone(247, 0.6, 'sawtooth', 0.09); },
   sample: () => { noise(0.5, 0.08, 1200, 0.4); },
+  jet: () => noise(0.22, 0.05, 2200, 0.6),
 };
 const sfxAt = {};
 function sfx(n, a, gap = 0) { if (!AC) return; const now = performance.now(); if (gap && now - (sfxAt[n] || 0) < gap) return; sfxAt[n] = now; SFX[n](a); }
@@ -95,7 +96,7 @@ function sfx(n, a, gap = 0) { if (!AC) return; const now = performance.now(); if
 // ---------- game state
 const S = {
   seed: (Math.random() * 1e9) | 0, season: 1, cash: 0, mode: 'title', deed: false,
-  up: { discover: 0, dig: 0, bucket: 0, force: 0, breaker: 0, land: 0, haul: 0, dozer: 0, ripper: 0, crush: 0, sluice: 0, shake: 0 },
+  up: { discover: 0, dig: 0, bucket: 0, force: 0, breaker: 0, land: 0, haul: 0, dozer: 0, ripper: 0, monitor: 0, crush: 0, sluice: 0, shake: 0 },
   gold: 0, conc: 0, tail: 0, t: SEASON_LEN, price: OZ, flags: [], det: 0, time: 0, loan: 0, int: 0, intN: 0,
   stats: { dug: 0, panned: 0, samples: 0, career: 0 }, tips: {},
 };
@@ -475,7 +476,7 @@ function tickSettle() {
     settleI = (settleI + 1) % chunks.length;
     const ch = chunks[settleI];
     const yard = ch.x < YARD_X; // in the tailings yard everything that comes to rest packs down too; on the plant floor between it stays loose
-    if (ch.kind > (yard ? K_PEBBLE : K_ROCK) || (!yard && ch.x < PIT_X + 0.6) || ch.rest < 1.5 || inAnyBed(ch.x, ch.y)) continue;
+    if (ch.kind > (yard ? K_PEBBLE : K_ROCK) || (!yard && ch.x < PIT_X + 0.6) || ch.rest < 1.5 || ch.wet > 0 || inAnyBed(ch.x, ch.y)) continue;
     const c = clamp(colOf(ch.x), 0, COLS - 1), r = Math.max(0, rowOf(ch.y));
     if (!solid(c, r) && !solid(c, r + 1) && !solid(c, r + 2) && !solid(c, r + 3)) continue; // resting on a machine, not on the ground
     pack(settleI);
@@ -738,6 +739,73 @@ function tickDozer(v, driven, p, vel, a, ax) {
   v.strain = lerp(v.strain, v.block ? 1 : 0, 0.12);
 }
 // Excavator numbers: the frame sets reach and base figures, the Bucket upgrade scales the load, Breakout Force scales the digging force (soil-cells a second).
+// ---------- hydraulic monitor ("giant"): a water cannon on a skid. The jet follows the cursor and stops at the first ground it meets.
+// That cell takes the water's work, kept in dmg[] like a bucket's or a breaker's; soft ground washes out as loose dirt, frozen muck thaws
+// to fill in place. Along the open stretch before it, the stream drives loose dirt, so the player herds slurry along the ground to the cut.
+// Loose dirt the water touches stays wet for two seconds and does not pack, then packs as usual with its gold: nothing is lost, nothing jams.
+const JET_R = 0.3; // radius of the patch of face the stream works
+const MON = [null, { reach: 7, p: 6, push: 5, n: 'Hand Giant' }, { reach: 10.5, p: 12, push: 9, n: 'Big Giant' }]; // p: water pressure, in TOUGH work a second
+// What the water turns a cell into once enough work has gone in. 0: it washes out as loose pieces. Frozen muck thaws to fill.
+const JETTO = [0, 0, 0, T_FILL, 0, 0, 0, 0, 0, T_FILL, 0];
+// How much of the jet's pressure goes into one cell of ground type t, hit dist metres from the nozzle, for monitor tier m.
+// Returns work per second, in TOUGH units (a topsoil cell takes 1). 0: the water does nothing to it.
+// The feel, as multiples of the tier's pressure. Defaults: soft ground at full pressure, so a Hand Giant feeds about what a Sluice Box washes
+// and a Big Giant about what a Wash Plant washes. Frost thaws a cell in about a second: slow and exact, a window to the pay, not a ripper.
+// Hardpan 0: the pick and the excavator stay the way through it. Full force out to half the reach, a quarter at the end of it.
+// Open the game with ?tune for sliders; the address bar keeps the values, e.g. ?tune&frost=3&tail=0.5.
+const JET = { soft: 1, rubble: 0.5, frost: 2.5, hard: 0, full: 0.5, tail: 0.25, push: 1 };
+{ const q = new URLSearchParams(location.search); if (q.has('tune')) for (const k in JET) if (q.has(k) && isFinite(+q.get(k))) JET[k] = +q.get(k); }
+function jetWork(t, dist, m) {
+  const k = t === T_SOIL || t === T_GRAVEL || t === T_FILL ? JET.soft : t === T_RUBBLE ? JET.rubble : t === T_FROST ? JET.frost : t === T_HARDPAN ? JET.hard : 0;
+  const f = dist / m.reach, fall = f <= JET.full ? 1 : lerp(1, JET.tail, (f - JET.full) / Math.max(0.01, 1 - JET.full));
+  return m.p * k * fall;
+}
+function makeMonitor(tier) {
+  const s = 0.8, x = 35.6;
+  const b = world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(x, -0.6).setAngularDamping(4).setLinearDamping(0.4).setCanSleep(false));
+  world.createCollider(R.ColliderDesc.cuboid(0.9 * s, 0.22 * s).setTranslation(0, -0.05).setCollisionGroups(GV).setFriction(0.3).setDensity(5), b);
+  const v = { kind: 'mon', tier, s, b, inv: [], cap: 0, aim: -0.3, jet: 0, jx: x, jy: 0, spd: 1.4, wheels: [-0.7, 0.7], wr: 0.3 * s, wy: 0.05, rest: 0.42, droop: 0.15,
+    wlen: [0, 0], home: x, spin: 0, name: MON[tier + 1].n };
+  VEHS.push(v); return v;
+}
+function tickMonitor(v, driven, p) {
+  const m = MON[S.up.monitor]; v.jet = 0;
+  if (!m || !driven) return;
+  const nx = p.x, ny = p.y - 0.75, ax = mouse.wx - nx, ay = mouse.wy - ny, al = Math.hypot(ax, ay) || 1, ux = ax / al, uy = ay / al;
+  v.aim = Math.atan2(uy, ux);
+  if (!mouse.l) return;
+  v.jet = 1; sfx('jet', 0, 200);
+  let d = 0.3, ox = nx, oy = ny; // ox, oy: the last open air the stream passed through
+  for (; d < m.reach; d += CS / 2) {
+    const x = nx + ux * d, y = ny + uy * d, c = colOf(x), r = rowOf(y);
+    if (c < 0 || c >= COLS || r >= ROWS) break;
+    if (!solid(c, r)) { pushLoose(x, y, ux, uy, m.push * JET.push); ox = x; oy = y; continue; }
+    if (c >= lockCol) { offClaim(); break; }
+    // the stream spreads over a patch of the face, so it opens a hole the slurry can fall out of, not a one-cell tunnel; the pressure is shared, not multiplied
+    const hit = [];
+    for (let rr = Math.max(0, rowOf(y - JET_R)); rr <= Math.min(ROWS - 1, rowOf(y + JET_R)); rr++) for (let cc = Math.max(0, colOf(x - JET_R)); cc <= Math.min(lockCol - 1, colOf(x + JET_R)); cc++) {
+      const i = rr * COLS + cc, ex = (cc + 0.5) * CS - x, ey = Y0 + (rr + 0.5) * CS - y; if (!typ[i] || ex * ex + ey * ey > JET_R * JET_R) continue;
+      const w = jetWork(typ[i], d, m) || 0; if (w > 0) hit.push([i, cc, rr, w]);
+    }
+    for (const [i, cc, rr, w] of hit) {
+      const t = typ[i]; dmg[i] += w * DT / hit.length;
+      if (dmg[i] < TOUGH[t]) continue;
+      if (JETTO[t]) { setCell(cc, rr, JETTO[t], gold[i]); queueCollapse(cc, rr); queueNear(cc, rr); }
+      else breakCell(cc, rr, (rec, bx) => { spawnChunk(ox + bx - (cc + 0.5) * CS, oy, rec, -ux * 2, -2.5 - Math.max(0, uy) * 1.5).wet = 2; }, BPC); // the slurry comes out of the face into the open, toward the nozzle: a piece born inside the ground would be packed straight back
+    }
+    if (hit.length) wakeNear(x, y, 1.5);
+    if (Math.random() < 0.5) puff(x, y, 1, '#bfe3f7', 2, 0.25, 6, 0.05); // spray: looks only
+    break;
+  }
+  v.jx = nx + ux * d; v.jy = ny + uy * d;
+}
+// Loose pieces in the stream are shoved along it (never down into the ground) and kept wet, so they keep moving instead of packing.
+function pushLoose(x, y, ux, uy, push) {
+  for (const ch of chunks) {
+    if (Math.abs(ch.x - x) > 0.35 || Math.abs(ch.y - y) > 0.35) continue;
+    const k = push * ch.b.mass() * DT; ch.b.applyImpulse({ x: ux * k, y: Math.min(0, uy) * k }, true); ch.wet = 2;
+  }
+}
 const EX_BASE = [{ cap: 6, br: 0.45, f: 60 }, { cap: 12, br: 0.58, f: 110 }, { cap: 22, br: 0.75, f: 200 }], BUCKET = [1, 1.5, 2.2], FORCE = [1, 1.6, 2.6, 4.2];
 function exStats(v) { const e = EX_BASE[v.tier], k = BUCKET[S.up.bucket]; v.cap = Math.round(e.cap * k) * YD; v.br = e.br * Math.sqrt(k); v.force = e.f * FORCE[S.up.force]; }
 function makeEx(tier) {
@@ -759,6 +827,7 @@ function enterVehicle(v) {
   PL.veh = v; PL.b.setEnabled(false); PL.lad = false; PL.b.setGravityScale(1, true);
   if (v.kind === 'truck') tipOnce('truck', '<b>Dump truck.</b> <kbd>A</kbd>/<kbd>D</kbd> drive. Park against the stop-block at the cut and hold <kbd>W</kbd> to tip the bed. <kbd>E</kbd> gets out, <kbd>R</kbd> recovers it to the road.');
   else if (v.kind === 'dozer') tipOnce('dozer', '<b>Dozer.</b> The blade faces your mouse and follows its height. Drop it a little below the ground and drive: it cuts and carries. Raise it and the load spreads out. Push pay over the cut into the plant. <kbd>E</kbd> gets out.');
+  else if (v.kind === 'mon') tipOnce('mon', '<b>Hydraulic monitor.</b> Hold <kbd>click</kbd> and the jet follows your mouse. It washes soft banks down and drives loose dirt along the ground: herd it to the cut. <kbd>A</kbd>/<kbd>D</kbd> drag the skid, <kbd>E</kbd> gets out.');
   else tipOnce('ex', '<b>Excavator.</b> The bucket follows your mouse and bites whatever it touches. Hold <kbd>click</kbd> to dump. <kbd>A</kbd>/<kbd>D</kbd> track, <kbd>E</kbd> gets out.');
 }
 function exitVehicle() {
@@ -831,6 +900,7 @@ function tickVehicle(v) {
     return;
   }
   if (v.kind === 'dozer') { tickDozer(v, driven, p, vel, a, ax); return; }
+  if (v.kind === 'mon') { tickMonitor(v, driven, p); return; }
   // excavator arm: bucket centre chases the cursor, digs what it touches
   let bx = p.x + v.rel.x, by = p.y + v.rel.y;
   const ham = v.tool === 1, rad = ham ? 0.18 : v.br, full = ham || v.inv.length + BPC > v.cap; // the breaker tip digs nothing by leaning on it
@@ -1064,6 +1134,10 @@ const CAT = [
     { n: 'None', d: 'Hard ground has to be fought with the bucket.' },
     { n: 'Ripper Shank', c: 1300, d: 'Hold click to drop the shank behind the dozer. Hardpan it passes through turns to loose dirt, fractured bedrock to rubble.' },
     { n: 'Deep Ripper', c: 3500, d: 'Rips half as deep again with twice the pull.' }] },
+  { k: 'monitor', name: 'Hydraulic Monitor', tiers: [
+    { n: 'None', d: 'No water on the claim.' },
+    { n: 'Hand Giant', c: 1500, d: 'A water cannon on a skid. E to man it, A / D to drag it, the jet follows your mouse: hold click. It washes soft banks down and drives loose dirt along the ground, over the cut and into the plant. It thaws frozen muck. Hardpan shrugs it off.' },
+    { n: 'Big Giant', c: 4200, d: 'Twice the pressure and half again the reach.' }] },
   { k: 'sluice', sec: 'Wash Plant', name: 'Sluicing', tiers: [
     { n: 'None', d: 'Every yard is panned by hand, and a pan loses half the gold.' },
     { n: 'Sluice Box', c: 500, d: 'Dump into the hopper. Feed rolls pull the dirt down and water does the work: about 35 yards a minute, and it catches most of the gold. Dump faster than that and the hopper backs up. Washed gravel heaps under its tail and has to be pushed clear now and then.' },
@@ -1077,7 +1151,7 @@ const CAT = [
 ];
 function applyUpgrades() {
   buildPlant();
-  const want = { truck: S.up.haul - 2, ex: S.up.dig - 2, dozer: S.up.dozer - 1 }, make = { truck: makeTruck, ex: makeEx, dozer: makeDozer };
+  const want = { truck: S.up.haul - 2, ex: S.up.dig - 2, dozer: S.up.dozer - 1, mon: S.up.monitor - 1 }, make = { truck: makeTruck, ex: makeEx, dozer: makeDozer, mon: makeMonitor };
   for (const kind in want) {
     let v = VEHS.find(q => q.kind === kind);
     let load = null;
@@ -1450,6 +1524,8 @@ const icon = (() => {
       : lv === 1 ? gnd(43) + ln('M20 31L15 37M40 30L45 43', ST2, 2.2) + ln('M42 27L61 19', WD, 2.6) + pa('M15 17Q31 2 47 17Z', DIRT) + pa('M22 17Q31 9 38 17Z', DIRT2) + pa('M12 17H50L43 31H21Z', Y1) + pa('M19.5 28H44.5L43 31H21Z', Y2) + ci(14, 37.5, 5.5, ST2) + ci(14, 37.5, 2.2, ROD)
       : gnd() + truck(lv === 2 ? 0.74 : 1, lv === 3),
     dozer: lv => gnd() + dozer([0.62, 0.62, 0.8, 1][lv]),
+    monitor: lv => { const big = lv > 1; return gnd() + rc(6, 36, 18, 5, ST2, 1) + rc(7, 31, 16, 5, Y1, 1.5) + rc(7, 34.5, 16, 1.5, Y2) + rc(13, 24, 4, 8, ST1, 1)
+      + ln('M15 25L' + (big ? 30 : 27) + ' ' + (big ? 15 : 17), ST2, big ? 4.2 : 3.4) + ln('M' + (big ? 31 : 28) + ' ' + (big ? 14 : 16) + 'Q46 6 58 ' + (big ? 38 : 40), '#bfe3f7', big ? 3.4 : 2.4) + ci(56, 41, 3.5, '#bfe3f7'); },
     ripper: lv => { const d = lv > 1 ? 17 : 10, y = 27 + d;
       return rc(0, 27, 64, 21, '#6f4033') + [31, 35, 40, 44].map(q => ln('M26 ' + q + 'h9m5 0h12', '#56302a', 0.8)).join('') + pa('M0 27H25V' + (y - 2) + 'L20 ' + y + 'H0Z', DIRT) + [[5, 31], [13, 29.5], [9, 35], [17, 33], [4, 38], [14, 40], [8, 42]].filter(p => p[1] < y - 2).map(p => ci(p[0], p[1], 1.3, DIRT2)).join('') + rc(0, 27, 64, 1.2, DIRT2)
         + rc(37, 12, 30, 15, ST2, 7.5) + rc(38.5, 13.5, 28, 12, TR, 6) + ci(44.5, 19.5, 2.4, ST1) + rc(42, 1, 24, 11, Y1, 1.5) + rc(42, 9, 24, 3, Y2) + ln('M40 10L28 13M40 18L29 19', ST1, 2.6)
@@ -1551,6 +1627,17 @@ function drawVehicle(v, time) {
     ctx.fillStyle = driven ? '#fff6c2' : '#cfc7b0'; ctx.fillRect(1.86, -0.76, 0.1, 0.16);
     v.wheels.forEach((wx, i) => tyre(wx, (v.wlen[i] - v.wr) / s, v.wr / s, v.spin));
     ctx.restore();
+    return;
+  }
+  if (v.kind === 'mon') {
+    ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(a);
+    ctx.fillStyle = ST2; ctx.fillRect(-0.8, -0.2, 1.6, 0.26); ctx.fillStyle = Y1; ctx.fillRect(-0.7, -0.42, 1.4, 0.24); ctx.fillStyle = Y2; ctx.fillRect(-0.7, -0.24, 1.4, 0.06);
+    ctx.fillStyle = ST1; ctx.fillRect(-0.12, -0.78, 0.24, 0.38);
+    v.wheels.forEach((wx, i) => tyre(wx, v.wlen[i] - v.wr, v.wr, v.spin));
+    ctx.restore();
+    const nx = p.x, ny = p.y - 0.75, bx = nx + Math.cos(v.aim) * 0.9, by = ny + Math.sin(v.aim) * 0.9;
+    ctx.lineCap = 'round'; ctx.strokeStyle = ST2; ctx.lineWidth = 0.2; line(nx, ny, bx, by); ctx.strokeStyle = ROD; ctx.lineWidth = 0.09; line(nx, ny, bx, by);
+    if (v.jet) { ctx.strokeStyle = 'rgba(191,227,247,0.75)'; ctx.lineWidth = 0.12 + 0.03 * Math.sin(time * 40); line(bx, by, v.jx, v.jy); }
     return;
   }
   const f = v.kind === 'dozer' ? v.f : v.bcx >= p.x ? 1 : -1, ca = Math.cos(a), sa = Math.sin(a);
@@ -1721,6 +1808,7 @@ function coachText() {
   if (tailFull) return '<b>The sluice tail is buried in tailings and the plant is choked</b>: it washes only as fast as the water cuts the heap away. Take a dozer down the ramp into the cut and push the heap left, off the bank into the creek. A bucket or a shovel shifts it too.';
   if (PL.veh && PL.veh.kind === 'ex' && PL.veh.inv.length + BPC > PL.veh.cap) return '<b>Bucket full.</b> Swing it over the truck bed or the hopper and hold <b>click</b> to dump.';
   if (PL.veh && PL.veh.kind === 'dozer') return 'Blade faces the <b>mouse</b> and follows its height: below the ground it cuts, above it spreads · <kbd>A</kbd> <kbd>D</kbd> drive' + (S.up.ripper ? ' · hold <b>click</b> to rip behind you' : '') + ' · <kbd>E</kbd> get out';
+  if (PL.veh && PL.veh.kind === 'mon') return 'Hold <b>click</b>: the jet follows your <b>mouse</b> · wash the bank down, then drive the slurry to the cut · <kbd>A</kbd> <kbd>D</kbd> drag the skid · <kbd>E</kbd> get out';
   if (PL.veh) return PL.veh.kind === 'truck'
     ? '<kbd>A</kbd> <kbd>D</kbd> drive · hold <kbd>W</kbd> to tip the bed · <kbd>E</kbd> get out · <kbd>R</kbd> recover to the road'
     : 'The bucket follows your <b>mouse</b> and digs what it touches · hold <b>click</b> to dump · <kbd>A</kbd> <kbd>D</kbd> track · <kbd>E</kbd> get out' + (S.up.breaker ? ' · <kbd>Q</kbd> swaps bucket and breaker' : '');
@@ -1753,8 +1841,9 @@ function updateHud() {
   if (!v) { name = CAT.find(c => c.k === 'dig').tiers[Math.min(1, S.up.dig)].n; lbl = CAT.find(c => c.k === 'haul').tiers[Math.min(1, S.up.haul)].n; n = PL.inv.length; cap = handCap(); }
   else if (v.kind === 'ex') { name = v.name; lbl = 'Bucket'; n = v.inv.length; cap = v.cap; }
   else if (v.kind === 'dozer') { name = v.name; lbl = 'Blade'; n = v.inv.length; cap = v.cap; }
+  else if (v.kind === 'mon') { name = v.name; lbl = 'Jet'; n = v.jet ? YD : 0; cap = YD; }
   else { name = v.name; lbl = 'Bed'; n = v.inv.length; cap = v.cap; }
-  $('hTool').textContent = name; $('hLoadL').textContent = lbl; $('hLoad').textContent = (n / YD).toFixed(1) + ' / ' + cap / YD + ' yd';
+  $('hTool').textContent = name; $('hLoadL').textContent = lbl; $('hLoad').textContent = (n / YD).toFixed(1) + ' / ' + cap / YD + ' yd'; if (v && v.kind === 'mon') $('hLoad').textContent = v.jet ? 'on' : 'off';
   $('bLoad').style.width = Math.min(100, 100 * n / cap) + '%';
   if (S.up.discover >= 1) { const on = Math.round(S.det * 12), kids = $('det').children; for (let i = 0; i < 12; i++) kids[i].className = i < on && !v ? 'on' : ''; }
   const c = coachText(); if ($('coach').innerHTML !== c) $('coach').innerHTML = c;
@@ -1775,6 +1864,26 @@ addEventListener('mousemove', e => { mouse.sx = e.clientX; mouse.sy = e.clientY;
 cv.addEventListener('mousedown', e => { audioInit(); if (e.button === 0) mouse.l = true; if (e.button === 2) mouse.r = true; });
 addEventListener('mouseup', e => { if (e.button === 0) mouse.l = false; if (e.button === 2) mouse.r = false; });
 addEventListener('contextmenu', e => e.preventDefault());
+// ---------- ?tune: sliders for the hydraulic monitor's feel, for playtesting. The address bar keeps the values so a setting can be shared as a link.
+if (new URLSearchParams(location.search).has('tune')) {
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;right:10px;top:110px;z-index:5;width:250px;background:#241d16;border:1px solid #6b5a3a;border-radius:4px;padding:8px 12px;color:#f3ead7;font:12px/1.3 system-ui,sans-serif;box-shadow:3px 3px 0 rgba(20,14,8,.45)';
+  const rows = [['soft', 'Soil, gravel, fill', 3, 0.05], ['rubble', 'Rubble', 3, 0.05], ['frost', 'Frozen muck (thaws)', 8, 0.1], ['hard', 'Hardpan (loosens)', 2, 0.05],
+    ['full', 'Full force out to (share of reach)', 1, 0.05], ['tail', 'Force left at full reach', 1, 0.05], ['push', 'Shove on loose dirt', 4, 0.1]];
+  box.innerHTML = '<div style="text-transform:uppercase;letter-spacing:.12em;color:#b9ab8e;font-size:11px;margin-bottom:6px">Monitor tuning</div>'
+    + rows.map(([k, n, max, st]) => '<label style="display:block;margin:5px 0">' + n + ' <b id="tv-' + k + '" style="float:right"></b><input id="tn-' + k + '" type="range" min="0" max="' + max + '" step="' + st + '" style="width:100%;accent-color:#f4c430"></label>').join('')
+    + '<div style="display:flex;gap:6px;margin-top:6px"><button id="tg1">Hand Giant</button><button id="tg2">Big Giant</button><button id="tg0">Defaults</button></div>';
+  document.body.appendChild(box);
+  const DEF = { ...JET }, show = () => {
+    for (const [k] of rows) { $('tn-' + k).value = JET[k]; $('tv-' + k).textContent = '\u00d7' + (+JET[k]).toFixed(2).replace(/\.?0+$/, ''); }
+    const q = new URLSearchParams(location.search); for (const k in JET) if (JET[k] !== DEF[k]) q.set(k, JET[k]); else q.delete(k);
+    history.replaceState(null, '', '?' + q.toString().replace(/tune=(&|$)/, 'tune$1'));
+  };
+  for (const [k] of rows) { const el = $('tn-' + k); el.oninput = () => { JET[k] = +el.value; show(); }; el.onchange = () => el.blur(); } // blur: arrow keys go back to the miner
+  const give = n => { if (!booted) return; S.up.monitor = n; applyUpgrades(); toast('Tuning: ' + MON[n].n + ' on the road.'); };
+  $('tg1').onclick = () => give(1); $('tg2').onclick = () => give(2); $('tg0').onclick = () => { Object.assign(JET, DEF); show(); };
+  show();
+}
 addEventListener('wheel', e => { if (S.mode === 'play') cam.user = clamp(cam.user * (e.deltaY > 0 ? 0.92 : 1.08), 0.5, 1.8); }, { passive: true });
 
 // ---------- main loop
@@ -1792,7 +1901,7 @@ function tick() {
       do t.y -= CS / 2; while (field(t.x, t.y) > ISO - 2);
       ch.b.setTranslation(t, true); ch.b.setLinvel({ x: 0, y: 0 }, true); dbg.rescued++;
     }
-    const mv = Math.abs(t.x - ch.x) + Math.abs(t.y - ch.y); ch.rest = mv < 0.003 ? ch.rest + DT : mv > 0.03 ? 0 : ch.rest; ch.x = t.x; ch.y = t.y; // a nudge from packing neighbours does not restart the clock
+    const mv = Math.abs(t.x - ch.x) + Math.abs(t.y - ch.y); ch.rest = mv < 0.003 ? ch.rest + DT : mv > 0.03 ? 0 : ch.rest; ch.x = t.x; ch.y = t.y; if (ch.wet > 0) ch.wet -= DT; // a nudge from packing neighbours does not restart the clock
     if ((t.x > roll || t.x < YARD_X) !== ch.lock) { ch.lock = !ch.lock; ch.b.setAngularDamping(ch.lock ? 40 : 1.6); }
   }
   tickPlant(); tickCollapse(); tickSettle();
@@ -1867,6 +1976,8 @@ function selfTest() {
   S.cash = 1000; S.loan = 400; S.deed = true; S.up.sluice = 2; S.up.crush = 1; ok(Math.abs(estate() - (1000 - 400 + DEED + gearValue())) < 1e-6 && gearValue() >= (500 + 3200 + 1500) / 2, 'estate must be cash, deed and gear at half price, less the bank'); S.deed = false; S.cash = 0; S.loan = 0;
   S.gold = 1000; S.conc = 0; S.tail = 0; S.t = 0; S.loan = 1000; S.intN = 0; run(1);
   ok(S.mode === 'summary' && Math.abs(S.loan - 900) < 0.01 && Math.abs(S.cash - (1000 * saleMult() - 300 - (1000 * Math.pow(1 + LOAN_RATE, 4) - 900))) < 1, 'season must settle gold sale minus lease minus the bank (four interest marks and a tenth), loan left ' + S.loan.toFixed(2));
+  ok([T_HARDPAN, T_FRAC, T_REEF, T_BEDROCK, T_PAD].every(t => jetWork(t, 1, MON[1]) === 0), 'water must not cut hardpan, bedrock, reef or the road');
+  ok(jetWork(T_SOIL, 1, MON[1]) > jetWork(T_SOIL, MON[1].reach * 0.95, MON[1]) && jetWork(T_SOIL, MON[2].reach * 0.95, MON[2]) > 0, 'the jet must weaken with distance and still cut at full reach');
   for (const c of CAT) c.tiers.forEach((t, i) => { const s = icon(c.k, i || +(t.n === 'None')); if (new DOMParser().parseFromString(s, 'image/svg+xml').querySelector('parsererror') || /NaN|undefined/.test(s)) fails.push('icon ' + c.k + i); });
   const msg = fails.length ? 'SELFTEST FAIL: ' + fails.join(' | ') : 'SELFTEST PASS';
   console.log(msg); document.title = msg; return fails;

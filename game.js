@@ -1864,6 +1864,82 @@ addEventListener('mousemove', e => { mouse.sx = e.clientX; mouse.sy = e.clientY;
 cv.addEventListener('mousedown', e => { audioInit(); if (e.button === 0) mouse.l = true; if (e.button === 2) mouse.r = true; });
 addEventListener('mouseup', e => { if (e.button === 0) mouse.l = false; if (e.button === 2) mouse.r = false; });
 addEventListener('contextmenu', e => e.preventDefault());
+// ---------- controller: an Xbox pad (or any pad the browser reads in its standard mapping), over Bluetooth or USB, polled every frame.
+// In play it drives the game through the same key events as the keyboard, so every control behaves the same: the D-pad and the left stick
+// (past half way) are the arrow keys, A jump, X interact (hold it at the tub to pan), Y prospect, B scoop, LB recover, RB hop, View help,
+// Menu catalog. The triggers are the mouse buttons (RT left, LT right) and the right stick moves the cursor; clicking it cycles the zoom.
+// Behind a menu the D-pad and the stick move the focus to the nearest button that way, A presses it, B backs out (Esc), Menu closes the catalog.
+const pad = { st: {}, held: {}, l: false, r: false, inMenu: false, rumbleT: 0, seen: false };
+const reticle = document.createElement('div');
+reticle.style.cssText = 'position:fixed;z-index:9;width:22px;height:22px;margin:-11px 0 0 -11px;border:2px solid #f4c430;border-radius:50%;box-shadow:0 0 0 2px #15110c;pointer-events:none;display:none';
+document.body.appendChild(reticle);
+addEventListener('mousemove', () => { reticle.style.display = 'none'; }); // the real mouse takes the cursor back
+addEventListener('gamepadconnected', e => { if (booted) toast('<b>Controller connected.</b> Right stick aims, <b>RT</b> digs, <b>X</b> gets in, <b>Menu</b> opens the catalog.'); });
+const padKey = (type, k) => dispatchEvent(new KeyboardEvent(type, { key: k }));
+const padTap = k => { padKey('keydown', k); padKey('keyup', k); };
+function padFocus(el) {
+  for (const o of document.querySelectorAll('.padfocus')) o.classList.remove('padfocus');
+  if (el) { el.focus({ preventScroll: true }); el.classList.add('padfocus'); el.scrollIntoView({ block: 'nearest' }); }
+}
+// the focus moves to the nearest button in the direction (dx, dy): closest along it, with a penalty for being off to the side
+function padMove(dx, dy) {
+  const all = [...$('modal').querySelectorAll('button:not([disabled]),a[href]')].filter(el => el.offsetParent), at = document.activeElement;
+  if (!all.length) return;
+  if (!all.includes(at)) { padFocus(all[0]); return; } // nothing focused yet: the first button in tab order, as a browser would
+  const r = at.getBoundingClientRect(), cx = r.x + r.width / 2, cy = r.y + r.height / 2; let best = null, bd = Infinity;
+  for (const el of all) {
+    if (el === at) continue;
+    const q = el.getBoundingClientRect(), ex = q.x + q.width / 2 - cx, ey = q.y + q.height / 2 - cy, along = ex * dx + ey * dy;
+    if (along <= 1) continue;
+    const score = along + 2 * Math.abs(ex * dy - ey * dx); if (score < bd) { bd = score; best = el; }
+  }
+  if (best) padFocus(best);
+}
+function padRelease() {
+  for (const k in pad.held) if (pad.held[k]) { pad.held[k] = false; padKey('keyup', k); }
+  if (pad.l) { pad.l = false; mouse.l = false; } if (pad.r) { pad.r = false; mouse.r = false; }
+}
+function pollPad(dt) {
+  const gp = navigator.getGamepads ? [...navigator.getGamepads()].find(p => p && p.connected) : null;
+  if (!gp) { if (pad.seen) { pad.seen = false; padRelease(); pad.st = {}; } return; }
+  pad.seen = true;
+  const b = i => !!(gp.buttons[i] && (gp.buttons[i].pressed || gp.buttons[i].value > 0.5)), ax = i => gp.axes[i] || 0;
+  const st = { a: b(0), b: b(1), x: b(2), y: b(3), lb: b(4), rb: b(5), lt: b(6), rt: b(7), view: b(8), menu: b(9), rs: b(11),
+    left: b(14) || ax(0) < -0.5, right: b(15) || ax(0) > 0.5, up: b(12) || ax(1) < -0.5, down: b(13) || ax(1) > 0.5 };
+  const was = pad.st, press = k => st[k] && !was[k]; pad.st = st;
+  if ($('modal').classList.contains('on')) {
+    if (!pad.inMenu) { pad.inMenu = true; padRelease(); padMove(0, 0); } // stop the miner, and put the focus on the menu's first button
+    if (press('left')) padMove(-1, 0); if (press('right')) padMove(1, 0); if (press('up')) padMove(0, -1); if (press('down')) padMove(0, 1);
+    if (press('a')) {
+      const el = document.activeElement, list = () => [...$('modal').querySelectorAll('button:not([disabled]),a[href]')].filter(q => q.offsetParent);
+      if (!$('modal').contains(el)) padMove(0, 0);
+      else { const i = list().indexOf(el); audioInit(); el.click(); setTimeout(() => { if ($('modal').contains(document.activeElement)) return; const l = list(); padFocus(l[Math.min(i, l.length - 1)] || null); }, 0); } // a menu that redraws keeps the focus where it was
+    }
+    if (press('b') || press('view')) padTap('escape');
+    if (press('menu')) padTap('b');
+    return;
+  }
+  if (pad.inMenu) { pad.inMenu = false; padFocus(null); if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }
+  // play: held buttons are held keys, so holds (panning at the tub, climbing) work as they do on the keyboard
+  const want = { ' ': st.a, e: st.x, q: st.y, f: st.b, r: st.lb, h: st.rb, escape: st.view, b: st.menu, arrowleft: st.left, arrowright: st.right, arrowup: st.up, arrowdown: st.down };
+  for (const k in want) if (want[k] !== !!pad.held[k]) { pad.held[k] = want[k]; padKey(want[k] ? 'keydown' : 'keyup', k); }
+  if (st.rt !== pad.l) { pad.l = mouse.l = st.rt; if (st.rt) audioInit(); }
+  if (st.lt !== pad.r) { pad.r = mouse.r = st.lt; }
+  // the right stick moves the cursor: slow near the middle for fine aim, quick at the edge
+  const rx = ax(2), ry = ax(3), m = Math.hypot(rx, ry);
+  if (m > 0.15) {
+    const v = 1100 * Math.pow((m - 0.15) / 0.85, 2) / m * dt;
+    mouse.sx = clamp(mouse.sx + rx * v, 0, W); mouse.sy = clamp(mouse.sy + ry * v, 0, H); reticle.style.display = 'block';
+  }
+  if (reticle.style.display === 'block') { reticle.style.left = mouse.sx + 'px'; reticle.style.top = mouse.sy + 'px'; }
+  if (press('rs')) cam.user = cam.user > 1.2 ? 0.7 : cam.user < 0.9 ? 1 : 1.4;
+  // rumble: a jolt when ground breaks or a machine strains, a light buzz while the monitor's jet runs
+  const act = gp.vibrationActuator;
+  if (act && act.playEffect && clock > pad.rumbleT) {
+    const v = PL.veh, strong = clamp((cam.kick || 0) * 14, 0, 1), weak = v && v.jet ? 0.18 : v && v.strain > 0.5 ? 0.3 : 0;
+    if (strong > 0.2 || weak) { pad.rumbleT = clock + 0.07; act.playEffect('dual-rumble', { duration: 80, strongMagnitude: strong > 0.2 ? strong : 0, weakMagnitude: weak }).catch(() => {}); }
+  }
+}
 // ---------- ?tune: sliders for the hydraulic monitor's feel, for playtesting. The address bar keeps the values so a setting can be shared as a link.
 if (new URLSearchParams(location.search).has('tune')) {
   const box = document.createElement('div');
@@ -1914,6 +1990,7 @@ function tick() {
 let last = performance.now(), acc = 0, clock = 0;
 function frame(ts) {
   const dt = Math.min(0.05, (ts - last) / 1000); last = ts; clock += dt;
+  pollPad(dt);
   if (S.mode === 'play') {
     acc += dt; let n = 0;
     while (acc >= DT && n < 3 && S.mode === 'play') { tick(); acc -= DT; n++; }
